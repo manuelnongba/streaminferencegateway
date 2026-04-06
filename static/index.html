@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Streaming Inference Gateway</title>
+  </head>
+  <body>
+    <main>
+      <h1>Streaming Inference Gateway</h1>
+      <form id="run-form">
+        <label for="prompt">Prompt</label>
+        <input
+          id="prompt"
+          name="prompt"
+          type="text"
+          placeholder="Describe the task"
+          autofocus
+        />
+        <button id="run-button" type="submit">Run</button>
+      </form>
+      <section>
+        <h2>Output</h2>
+        <pre
+          id="output"
+          style="
+            min-height: 10rem;
+            border: 1px solid #ccc;
+            padding: 0.5rem;
+            white-space: pre-wrap;
+          "
+        ></pre>
+        <p id="status"></p>
+      </section>
+    </main>
+    <script>
+      const form = document.getElementById('run-form');
+      const promptInput = document.getElementById('prompt');
+      const output = document.getElementById('output');
+      const status = document.getElementById('status');
+      const runButton = document.getElementById('run-button');
+      let currentStream = null;
+
+      form.addEventListener('submit', async (event) => {
+        event.preventDefault();
+
+        if (currentStream) {
+          currentStream.close();
+          currentStream = null;
+        }
+
+        output.textContent = '';
+        status.textContent = 'Starting run…';
+        runButton.disabled = true;
+
+        try {
+          const payload = { prompt: promptInput.value.trim() };
+          const response = await fetch('/runs', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+
+          if (!response.ok) {
+            const error = await response
+              .json()
+              .catch(() => ({ error: 'failed to parse error' }));
+            throw new Error(error.error || 'failed to start run');
+          }
+
+          const body = await response.json();
+          const runId = body.id;
+          status.textContent = `Run ${runId} streaming…`;
+          startStream(runId);
+        } catch (err) {
+          status.textContent = `Error: ${err.message}`;
+          runButton.disabled = false;
+        }
+      });
+
+      function startStream(runId) {
+        const source = new EventSource(`/runs/${runId}/stream`);
+        currentStream = source;
+
+        source.addEventListener('token', (event) => {
+          output.textContent += event.data + ' ';
+        });
+
+        source.addEventListener('done', () => {
+          status.textContent = 'Run complete';
+          closeStream();
+        });
+
+        source.addEventListener('error', (event) => {
+          status.textContent = `Run error: ${event.data}`;
+          closeStream();
+        });
+
+        source.onerror = () => {
+          if (status.textContent.startsWith('Run')) {
+            status.textContent = 'Connection lost';
+          }
+          closeStream();
+        };
+      }
+
+      function closeStream() {
+        if (currentStream) {
+          currentStream.close();
+          currentStream = null;
+        }
+        runButton.disabled = false;
+      }
+    </script>
+  </body>
+</html>
