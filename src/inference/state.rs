@@ -2,16 +2,15 @@ use super::run::RunEntry;
 
 use std::collections::VecDeque;
 use std::net::{IpAddr};
+use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use dashmap::DashMap;
 
 use tokio::sync::{Semaphore};
 
 use uuid::Uuid;
-
-use std::time::{Duration, Instant};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 const MAX_CONCURRENT_STREAMS: usize = 32;
 const RATE_LIMIT_REQUESTS: usize = 12;
@@ -20,7 +19,7 @@ const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 
 #[derive(Debug)]
 pub struct AppState { 
-    pub runs: DashMap<Uuid, Arc<RunEntry>>,
+    pub runs: DashMap<Uuid, RunEntry>,
     pub metrics: Arc<Metrics>,
     pub concurrency: Arc<Semaphore>,
     pub rate_limiter: RateLimiter,
