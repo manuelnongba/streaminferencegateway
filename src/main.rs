@@ -18,14 +18,13 @@ use axum::response::{Html};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 
-use futures_util::Stream;
+use futures_core::Stream;
 
 
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, OwnedSemaphorePermit};
 use tokio::time::{self, MissedTickBehavior};
 
-use tower::ServiceBuilder;
 use tower_http::trace::TraceLayer;
 
 use tracing::{info, warn};
@@ -57,11 +56,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/runs/:id/stream", get(stream_run))
         .route("/", get(index))
         .with_state(state)
-        .layer(
-            ServiceBuilder::new()
-                .layer(TraceLayer::new_for_http())
-                .into_inner(),
-        );
+        .layer(TraceLayer::new_for_http());
 
     let addr = SocketAddr::from(([0, 0, 0, 0], 8080));
     let listener = TcpListener::bind(addr).await?;
@@ -87,7 +82,7 @@ async fn start_run(
     let prompt = payload.prompt.unwrap_or_default();
     let preview = prompt_excerpt(&prompt);
     let run_id = Uuid::new_v4();
-    let run = Arc::new(RunEntry::new(prompt));
+    let run = RunEntry::new(prompt);
     state.runs.insert(run_id, run);
 
     info!(?run_id, client_ip = %addr.ip(), prompt_preview = %preview, "run registered");
@@ -106,11 +101,15 @@ async fn stream_run(
         .check(addr.ip())
         .map_err(|_| AppError::too_many_requests())?;
 
-    let run_arc = state
-        .runs
-        .get(&run_id)
-        .ok_or_else(|| AppError::not_found("run not found"))?
-        .clone();
+    let prompt = {
+        let run = state
+            .runs
+            .get(&run_id)
+            .ok_or_else(|| AppError::not_found("run not found"))?;
+
+        run.mark_streaming().map_err(AppError::conflict)?;
+        run.prompt.clone()
+    };
 
     let permit = state
         .concurrency
@@ -118,17 +117,12 @@ async fn stream_run(
         .try_acquire_owned()
         .map_err(|_| AppError::service_unavailable("too many active streams"))?;
 
-    if let Err(err) = run_arc.mark_streaming() {
-        drop(permit);
-        return Err(AppError::conflict(err));
-    }
-
     let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
 
     // Spawn token production so HTTP handler returns immediately with SSE stream.
     let generator_state = Arc::clone(&state);
     tokio::spawn(async move {
-        drive_run(run_id, run_arc, generator_state, tx, permit).await;
+        drive_run(run_id, prompt, generator_state, tx, permit).await;
     });
 
     let stream = stream_from_channel(rx);
@@ -141,7 +135,7 @@ async fn stream_run(
 // Producer task: emits synthetic tokens, handles cancellation cases, records metrics,
 async fn drive_run(
     run_id: Uuid,
-    run: Arc<RunEntry>,
+    prompt: String,
     state: Arc<AppState>,
     tx: mpsc::Sender<StreamItem>,
     permit: OwnedSemaphorePermit,
@@ -154,7 +148,7 @@ async fn drive_run(
     let mut tokens_sent: u64 = 0;
     let mut outcome = RunOutcome::Completed;
 
-    for token in simulate_tokens(&run.prompt) {
+    for token in simulate_tokens(&prompt) {
         if start.elapsed() >= STREAM_TIMEOUT {
             outcome = RunOutcome::Cancelled { reason: "timeout" };
             break;
@@ -164,7 +158,9 @@ async fn drive_run(
 
         match time::timeout(SEND_TIMEOUT, tx.send(StreamItem::Token(token))).await {
             Ok(Ok(())) => {
-                run.increment_tokens();
+                if let Some(run) = state.runs.get(&run_id) {
+                    run.increment_tokens();
+                }
                 tokens_sent += 1;
             }
             Ok(Err(_)) => {
@@ -193,7 +189,9 @@ async fn drive_run(
                     warn!(?run_id, timeout_ms = SEND_TIMEOUT.as_millis(), "timed out notifying completion");
                 }
             }
-            run.mark_finished(RunCompletion::Completed);
+            if let Some(run) = state.runs.get(&run_id) {
+                run.mark_finished(RunCompletion::Completed);
+            }
             let duration = guard.elapsed();
             state.metrics.record_success(tokens_sent, duration);
             info!(?run_id, tokens_sent, duration_ms = duration.as_millis(), "run completed");
@@ -208,15 +206,16 @@ async fn drive_run(
                     warn!(?run_id, timeout_ms = SEND_TIMEOUT.as_millis(), "timed out notifying abort");
                 }
             }
-            run.mark_finished(RunCompletion::Aborted {
-                reason: reason.to_string(),
-            });
+            if let Some(run) = state.runs.get(&run_id) {
+                run.mark_finished(RunCompletion::Aborted {
+                    reason: reason.to_string(),
+                });
+            }
             let duration = guard.elapsed();
             state.metrics.record_abort(tokens_sent);
             warn!(?run_id, tokens_sent, duration_ms = duration.as_millis(), reason, "run aborted");
         }
     }
-
     drop(permit);
     state.runs.remove(&run_id);
 }
